@@ -11,6 +11,8 @@ import {
 import searchByName from './searchByName.js'
 import searchByIdentity from './searchByIdentity.js'
 import registerName from './registerName.js'
+import deleteName from './deleteName.js'
+import tombstoneName from './tombstoneName.js'
 import validateName from './validateName.js'
 import getIdentityByIdentifier from '../identities/getIdentityByIdentifier.js'
 import convertToHomographSafeChars from '../utils/convertToHomographSafeChars.js'
@@ -119,6 +121,54 @@ export class NamesController {
     const identity = await getIdentityByIdentifier(this.grpcPool, this.quorumKeyProvider, identityId)
 
     return await registerName(this.grpcPool, this.quorumKeyProvider, name, identity, privateKey, preorderSalt, platformVersion)
+  }
+
+  /**
+   * Deletes a DPNS name (protocol v15+). The name is free again: anybody may register it.
+   * A contested name can not be deleted, only tombstoned with {tombstoneName}.
+   *
+   * @param name {string} username (ex. pshenmic.dash)
+   * @param identityId {IdentifierLike} identity identifier
+   * @param privateKey {PrivateKeyWASM} Authentication / High private key from your identity
+   * @param platformVersion {PlatformVersionLike=} Optional platform version (protocol version of the network by default)
+   *
+   * @return {Promise<IdentifierWASM>} id of the deleted domain document
+   */
+  async deleteName (name: string, identityId: IdentifierLike, privateKey: PrivateKeyWASM, platformVersion?: PlatformVersionLike): Promise<IdentifierWASM> {
+    const validation = validateName(name)
+
+    if (validation != null) {
+      throw new Error(validation)
+    }
+
+    const identity = await getIdentityByIdentifier(this.grpcPool, this.quorumKeyProvider, identityId)
+    const contract = await this.getDataContract()
+
+    return await deleteName(this.grpcPool, this.quorumKeyProvider, name, identity, privateKey, contract, platformVersion)
+  }
+
+  /**
+   * Tombstones a DPNS name (protocol v15+): the name is deleted and nobody can register it
+   * while the tombstone exists. A tombstone can not be undone. Any registered name can be
+   * tombstoned, including a contested one.
+   *
+   * @param name {string} username (ex. pshenmic.dash)
+   * @param identityId {IdentifierLike} identity identifier
+   * @param privateKey {PrivateKeyWASM} Authentication / High private key from your identity
+   * @param platformVersion {PlatformVersionLike=} Optional platform version used to create the tombstone document (protocol version of the network by default)
+   *
+   * @return {Promise<DocumentWASM>} the tombstone document
+   */
+  async tombstoneName (name: string, identityId: IdentifierLike, privateKey: PrivateKeyWASM, platformVersion?: PlatformVersionLike): Promise<DocumentWASM> {
+    const validation = validateName(name)
+
+    if (validation != null) {
+      throw new Error(validation)
+    }
+
+    const identity = await getIdentityByIdentifier(this.grpcPool, this.quorumKeyProvider, identityId)
+
+    return await tombstoneName(this.grpcPool, this.quorumKeyProvider, name, identity, privateKey, platformVersion)
   }
 
   /**

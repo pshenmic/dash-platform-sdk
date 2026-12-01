@@ -16,6 +16,7 @@ import getIdentityContractNonce from '../identities/getIdentityContractNonce.js'
 import broadcast from '../stateTransitions/broadcast.js'
 import waitForStateTransitionResult from '../stateTransitions/waitForStateTransitionResult.js'
 import testNameContested from './testNameContested.js'
+import getNamePublicKey from '../utils/getNamePublicKey.js'
 import getProtocolVersion from '../node/getProtocolVersion.js'
 import { DPNS_DATA_CONTRACT_ID } from '../constants.js'
 
@@ -24,15 +25,7 @@ async function sha256d (input: Uint8Array): Promise<Uint8Array> {
 }
 
 export default async function registerName (grpcPool: GRPCPool, quorumKeyProvider: QuorumKeyProvider, name: string, identity: IdentityWASM, privateKey: PrivateKeyWASM, preorderSalt?: Uint8Array, platformVersion?: PlatformVersionLike): Promise<Uint8Array | undefined> {
-  const [identityPublicKey] = identity.getPublicKeys().filter(identityPublicKey => identityPublicKey.getPublicKeyHash() === privateKey.getPublicKeyHash())
-
-  if (identityPublicKey == null) {
-    throw new Error('Private key does not match the identity')
-  }
-
-  if (identityPublicKey.securityLevel !== 'HIGH' && identityPublicKey.purpose !== 'AUTHENTICATION') {
-    throw new Error('Wrong private key, must be from AUTHENTICATION HIGH identity public key')
-  }
+  const identityPublicKey = getNamePublicKey(identity, privateKey)
 
   if (preorderSalt != null && preorderSalt.length !== 32) {
     throw new Error('Preorder salt must be 32 bytes length')
