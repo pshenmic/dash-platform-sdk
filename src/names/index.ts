@@ -97,15 +97,19 @@ export class NamesController {
    * or 0.2 Dash on earlier protocol versions.
    * Check your name is contested with .testNameContested(name) method to check if additional fee will be charged
    *
+   * On protocol v15+ (DPNS v3) the registration uses preorder hashes instead of a salt.
+   *
    * @param name {string} username (ex. pshenmic.dash)
    * @param identityId {IdentifierLike} identity identifier
    * @param privateKey {PrivateKeyWASM} Authentication / High private key from your identity
-   * @param preorderSalt {Uint8Array=} Optional 32 bytes salt of already existing preorder document. If provided, preorder step is skipped
+   * @param preorderSalt {Uint8Array=} Optional 32 bytes salt of an already existing preorder document (DPNS v2 only).
+   * If provided, preorder step is skipped
    * @param platformVersion {PlatformVersionLike=} Optional platform version used to create preorder and domain documents (protocol version of the network by default)
    *
-   * @return {Promise<Uint8Array>} preorder salt (also attached as `preorderSalt` to the error if domain broadcast fails)
+   * @return {Promise<Uint8Array | undefined>} preorder salt on DPNS v2 (also attached as `preorderSalt` to the error if domain broadcast fails),
+   * undefined on DPNS v3, which has no salt
    */
-  async registerName (name: string, identityId: IdentifierLike, privateKey: PrivateKeyWASM, preorderSalt?: Uint8Array, platformVersion?: PlatformVersionLike): Promise<Uint8Array> {
+  async registerName (name: string, identityId: IdentifierLike, privateKey: PrivateKeyWASM, preorderSalt?: Uint8Array, platformVersion?: PlatformVersionLike): Promise<Uint8Array | undefined> {
     const validation = validateName(name)
 
     if (validation != null) {
