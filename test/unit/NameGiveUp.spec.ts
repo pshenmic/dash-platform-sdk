@@ -65,8 +65,8 @@ describe('DPNS name give up', () => {
       fullName,
       identity,
       privateKey,
-      PlatformVersionWASM.PLATFORM_V15,
-      contract
+      contract,
+      PlatformVersionWASM.PLATFORM_V15
     )
 
     expect(deletedId.base58()).toEqual(domain.id.base58())
@@ -99,8 +99,8 @@ describe('DPNS name give up', () => {
       'alice.dash',
       identity,
       privateKey,
-      PlatformVersionWASM.PLATFORM_V15,
-      contract
+      contract,
+      PlatformVersionWASM.PLATFORM_V15
     )).rejects.toThrow('Contested DPNS name can not be deleted, tombstone it instead')
 
     expect(broadcast).not.toHaveBeenCalled()
@@ -117,8 +117,8 @@ describe('DPNS name give up', () => {
       fullName,
       identity,
       privateKey,
-      PlatformVersionWASM.PLATFORM_V15,
-      contract
+      contract,
+      PlatformVersionWASM.PLATFORM_V15
     )).rejects.toThrow('DPNS name test-identity-050.dash is not registered')
 
     expect(broadcast).not.toHaveBeenCalled()
@@ -136,8 +136,8 @@ describe('DPNS name give up', () => {
       fullName,
       identity,
       privateKey,
-      PlatformVersionWASM.PLATFORM_V15,
-      contract
+      contract,
+      PlatformVersionWASM.PLATFORM_V15
     )).rejects.toThrow('Identity does not own this DPNS name')
 
     expect(broadcast).not.toHaveBeenCalled()
@@ -176,8 +176,8 @@ describe('DPNS name give up', () => {
       fullName,
       identity,
       privateKey,
-      PlatformVersionWASM.PLATFORM_V14,
-      contract
+      contract,
+      PlatformVersionWASM.PLATFORM_V14
     )).rejects.toThrow('Giving up a DPNS name requires protocol version 15')
 
     await expect(tombstoneName(
