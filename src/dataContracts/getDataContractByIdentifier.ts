@@ -3,14 +3,9 @@ import { GetDataContractRequest } from '../../proto/generated/platform.js'
 import { GRPCPool } from '../grpcConnectionPool.js'
 import { QuorumKeyProvider } from '../quorumKeyProvider.js'
 import QueryExecutor from '../QueryExecutor.js'
-import { DPNS_DATA_CONTRACT_BYTES, DPNS_DATA_CONTRACT_ID } from '../constants.js'
 
 export default async function getByIdentifier (grpcPool: GRPCPool, quorumKeyProvider: QuorumKeyProvider, identifier: IdentifierLike): Promise<DataContractWASM> {
   const id = new IdentifierWASM(identifier)
-
-  if (id.base58() === DPNS_DATA_CONTRACT_ID) {
-    return DataContractWASM.fromBase64(DPNS_DATA_CONTRACT_BYTES, true, 9)
-  }
 
   const getDataContractRequest = GetDataContractRequest.create({
     version: {

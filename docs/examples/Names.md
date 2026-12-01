@@ -27,10 +27,36 @@ console.log(documents)
 Performs the full DPNS name registration sequence (preorder + domain document).
 Contested names (≤19 chars matching the DPNS pattern) include an additional 0.2 DASH masternode vote fee — check with `testNameContested` first.
 
+Since protocol v15 the network stores DPNS v3, which preorders the hashes of the name instead of a salted hash.
+
 ```javascript
 const privateKey = PrivateKeyWASM.fromHex('deadbeef...', 'testnet')
 
-await sdk.names.registerName('alice.dash', identityId, privateKey)
+// Returns the preorder salt on DPNS v2 (protocol v14 and earlier),
+// or undefined on DPNS v3 (protocol v15+)
+const preorderSalt = await sdk.names.registerName('alice.dash', identityId, privateKey)
+```
+
+## Delete Name
+
+Deletes a DPNS name (protocol v15+). The name becomes free again and anybody may register it.
+A contested name can not be deleted, only tombstoned.
+
+```javascript
+const deletedDocumentId = await sdk.names.deleteName('alice.dash', identityId, privateKey)
+
+console.log(deletedDocumentId)
+```
+
+## Tombstone Name
+
+Tombstones a DPNS name (protocol v15+): the name is deleted and nobody can register it while the tombstone exists.
+A tombstone can not be undone. Any registered name can be tombstoned, including a contested one.
+
+```javascript
+const tombstone = await sdk.names.tombstoneName('alice.dash', identityId, privateKey)
+
+console.log(tombstone)
 ```
 
 ## Test if Name is Contested
