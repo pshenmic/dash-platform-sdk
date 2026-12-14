@@ -221,6 +221,24 @@ describe('GRPCConnectionPool', () => {
   })
 
   describe('rate limit', () => {
+    const expectExcludedFor = async (retryAfter: string | undefined, excludeMs: number): Promise<void> => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
+      const client = await pool.getClient() as unknown as MockClient
+
+      fetchSpy
+        .mockResolvedValueOnce(rateLimitedResponse(retryAfter))
+        .mockResolvedValueOnce(OK_RESPONSE)
+
+      await client.fetch(`${NODE_A}${METHOD_PATH}`)
+
+      now.mockReturnValue(1_000_000 + excludeMs - 1_000)
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_B)
+
+      now.mockReturnValue(1_000_000 + excludeMs + 1_000)
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
+    }
+
     it('should retry on the next node and skip the rate limited one until Retry-After', async () => {
       const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
       const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
@@ -231,32 +249,15 @@ describe('GRPCConnectionPool', () => {
         .mockResolvedValueOnce(rateLimitedResponse('30', body))
         .mockResolvedValueOnce(OK_RESPONSE)
 
-      const response = await client.fetch(`${NODE_A}${METHOD_PATH}`)
-
-      expect(response).toBe(OK_RESPONSE)
+      await expect(client.fetch(`${NODE_A}${METHOD_PATH}`)).resolves.toBe(OK_RESPONSE)
       expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual([`${NODE_A}${METHOD_PATH}`, `${NODE_B}${METHOD_PATH}`])
-      // the refused response is released instead of waiting for GC
       expect(body.cancel).toHaveBeenCalled()
 
-      // NODE_A is skipped until the limit expires
       now.mockReturnValue(1_000_000 + 29_000)
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_B)
 
-      const limited = [
-        (await pool.getClient() as unknown as MockClient).url,
-        (await pool.getClient() as unknown as MockClient).url
-      ]
-
-      expect(limited).toEqual([NODE_B, NODE_B])
-
-      // and is returned to the pool afterwards
       now.mockReturnValue(1_000_000 + 31_000)
-
-      const restored = [
-        (await pool.getClient() as unknown as MockClient).url,
-        (await pool.getClient() as unknown as MockClient).url
-      ]
-
-      expect(restored).toContain(NODE_A)
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
     })
 
     it('should treat a grpc-status RESOURCE_EXHAUSTED response as a rate limit', async () => {
@@ -272,49 +273,11 @@ describe('GRPCConnectionPool', () => {
     })
 
     it('should exclude the node for a minute when Retry-After is missing', async () => {
-      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
-      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
-      const client = await pool.getClient() as unknown as MockClient
-
-      fetchSpy
-        .mockResolvedValueOnce(rateLimitedResponse())
-        .mockResolvedValueOnce(OK_RESPONSE)
-
-      await client.fetch(`${NODE_A}${METHOD_PATH}`)
-
-      now.mockReturnValue(1_000_000 + 59_000)
-
-      const urls = [
-        (await pool.getClient() as unknown as MockClient).url,
-        (await pool.getClient() as unknown as MockClient).url
-      ]
-
-      expect(urls).toEqual([NODE_B, NODE_B])
+      await expectExcludedFor(undefined, 60_000)
     })
 
     it('should cap Retry-After so a bad header cannot park the node for hours', async () => {
-      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
-      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
-      const client = await pool.getClient() as unknown as MockClient
-
-      fetchSpy
-        .mockResolvedValueOnce(rateLimitedResponse('86400'))
-        .mockResolvedValueOnce(OK_RESPONSE)
-
-      await client.fetch(`${NODE_A}${METHOD_PATH}`)
-
-      now.mockReturnValue(1_000_000 + 5 * 60 * 1000 - 1_000)
-
-      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_B)
-
-      now.mockReturnValue(1_000_000 + 5 * 60 * 1000 + 1_000)
-
-      const urls = [
-        (await pool.getClient() as unknown as MockClient).url,
-        (await pool.getClient() as unknown as MockClient).url
-      ]
-
-      expect(urls).toContain(NODE_A)
+      await expectExcludedFor('86400', 5 * 60 * 1000)
     })
 
     it('should return the rate limit response when there is no other node', async () => {
@@ -341,7 +304,6 @@ describe('GRPCConnectionPool', () => {
 
         await client.fetch(`${TESTNET_SEED_A}${METHOD_PATH}`)
 
-        // the first discovery is delayed, so it never competes with the first requests
         await jest.advanceTimersByTimeAsync(2_500)
 
         expect([...pool.dapiUrls].sort()).toEqual(['https://10.0.0.10:1443', 'https://10.0.0.9:1443'])
@@ -350,12 +312,10 @@ describe('GRPCConnectionPool', () => {
 
         expect(afterFirstDiscovery).toBeGreaterThan(0)
 
-        // an idle pool does no work: no discovery until the next request
         await jest.advanceTimersByTimeAsync(10 * 60 * 1000)
 
         expect(mockQuorumsInfoCalls).toBe(afterFirstDiscovery)
 
-        // the next request after the interval re-discovers the validators
         await client.fetch(`${TESTNET_SEED_A}${METHOD_PATH}`)
         await jest.advanceTimersByTimeAsync(0)
 

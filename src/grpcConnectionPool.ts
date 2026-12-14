@@ -12,23 +12,16 @@ const GRPC_DEFAULT_POOL_LIMIT = 15
 const GRPC_DEFAULT_REQUEST_TIMEOUT_MS = 10 * 1000
 const RETRY_DELAY_MS = 10
 
-// first ban lasts 60 seconds, every next ban without a successful request in between lasts e times longer
 const NODE_BASE_BAN_PERIOD_MS = 60 * 1000
 const NODE_DEFAULT_RATE_LIMIT_MS = 60 * 1000
-// a wrong node clock or header value must not park a node for hours
 const NODE_MAX_RATE_LIMIT_MS = 5 * 60 * 1000
 
-// Seeds bootstrap the pool without blocking init. Validator discovery runs after the first
-// successful request, so it never competes with the first queries.
 const SEED_DISCOVERY_DELAY_MS = 2500
 const SEED_DISCOVERY_TIMEOUT_MS = 3000
-// the pool re-reads validators on use once this interval has passed, so idle pools do no work
 const VALIDATOR_DISCOVERY_INTERVAL_MS = 10 * 60 * 1000
 
 const VALIDATOR_CHECK_CONCURRENCY = 2
-// platform produces empty blocks every 3 minutes, so a healthy chain is never older than that
 const VALIDATOR_CHECK_MAX_BLOCK_AGE_MS = 10 * 60 * 1000
-// The pool keeps serving requests with the seeds until this many validators are healthy.
 const VALIDATOR_CHECK_MIN_HEALTHY = 2
 const VALIDATOR_CHECK_TIMEOUT_MS = 5000
 
@@ -136,16 +129,9 @@ const parseRetryAfter = (value: string | null): number | undefined => {
   return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now())
 }
 
-// HTTP 429, or grpc RESOURCE_EXHAUSTED (8) returned in headers of a trailers-only response
-const isRateLimitResponse = (response: Response): boolean =>
-  response.status === 429 || response.headers.get('grpc-status') === '8'
-
 // errors raised before the request is sent to the node, so it is always safe to send it to another node
 const CONNECT_ERROR_CODES = ['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'ENETDOWN']
 
-/**
- * Checks if the error (or one of its causes) means that the connection to the node could not be established
- */
 const isConnectError = (error: unknown): boolean => {
   if (!(error instanceof Error)) {
     return false
@@ -168,16 +154,11 @@ export const createClient = (url: string, abortController?: AbortController, fet
   }))
 }
 
-/**
- * Runs a request with an AbortController that is aborted after the given timeout
- */
 const withTimeout = async <T>(request: (abortController: AbortController) => Promise<T>, timeoutMs = SEED_DISCOVERY_TIMEOUT_MS): Promise<T> => {
   const abortController = new AbortController()
   let timeout: ReturnType<typeof setTimeout> | undefined
 
   try {
-    // Race with a rejection as well: aborting a fetch is not guaranteed to settle the
-    // promise, e.g. while the TLS handshake is stuck, so the timeout must reject explicitly.
     return await Promise.race([
       request(abortController),
       new Promise<never>((_resolve, reject) => {
@@ -208,26 +189,21 @@ const isNodeHealthy = async (url: string, minProtocolVersion?: number): Promise<
 
     const { version, chain, time } = response.version.v0
 
-    // node is still syncing
     if (chain == null || Boolean(chain.catchingUp)) {
       return false
     }
 
-    // node runs a protocol version that is not supported by the SDK
-    // (e.g. newer software with incompatible proofs / responses)
     const protocol = version?.protocol?.drive
 
     if (protocol == null) {
       return false
     }
 
-    // the protocol version of the network is learned from the verified responses, so nodes of any supported version are used
     if (protocol.current < (minProtocolVersion ?? 1) || protocol.current > Number(LATEST_PLATFORM_VERSION)) {
       return false
     }
 
-    // chain is stalled, last block is too old relative to the node's own clock
-    // (local time is in seconds, block time is in milliseconds)
+    // local time is in seconds, block time is in milliseconds
     if (time?.block == null || Number(time.local) * 1000 - Number(time.block) > VALIDATOR_CHECK_MAX_BLOCK_AGE_MS) {
       return false
     }
@@ -238,8 +214,6 @@ const isNodeHealthy = async (url: string, minProtocolVersion?: number): Promise<
   }
 }
 
-// Fisher–Yates shuffle
-// Randomly shuffles the elements inside of array, having previously cloned it.
 const shuffle = <T>(array: T[]): T[] => {
   const result = [...array]
 
@@ -264,13 +238,9 @@ export default class GRPCConnectionPool implements GRPCPool {
   #minProtocolVersion?: number
   #nodeIndex = 0
   #initialization?: Promise<void>
-  // validator discovery is re-run on use after VALIDATOR_DISCOVERY_INTERVAL_MS
   #lastDiscovery?: number
-  // Known seeds that are not in the active pool yet, used only when the active nodes fail
   #fallbackUrls: string[] = []
-  // per-node ban escalation and the time the node is skipped until
   #nodeStates = new Map<string, { bannedTimes: number, excludedUntil: number }>()
-  // node that served (or is serving) the request of the client
   #clientNodes = new WeakMap<PlatformClient, string>()
 
   constructor (network: Network, grpcOptions?: GRPCOptions) {
@@ -332,10 +302,6 @@ export default class GRPCConnectionPool implements GRPCPool {
     this.#probeFallbacks()
   }
 
-  /**
-   * Healthchecks the fallback seeds in the background and promotes the healthy ones.
-   * An unhealthy seed stays in the fallback list, so a request retry can still try it.
-   */
   #probeFallbacks (): void {
     for (const url of [...this.#fallbackUrls]) {
       void isNodeHealthy(url, this.#minProtocolVersion).then(healthy => {
@@ -355,36 +321,20 @@ export default class GRPCConnectionPool implements GRPCPool {
     this.dapiUrls.push(url)
   }
 
-  /**
-   * Discovers validators after the first request and re-runs it on use once the interval has passed.
-   * Nothing is scheduled while the pool is idle, so a replaced pool does not keep polling.
-   */
   #scheduleDiscovery (): void {
-    if (this.#dapiUrl != null) {
-      return
-    }
-
     const lastDiscovery = this.#lastDiscovery
 
-    if (lastDiscovery != null && Date.now() - lastDiscovery < VALIDATOR_DISCOVERY_INTERVAL_MS) {
+    if (this.#dapiUrl != null || (lastDiscovery != null && Date.now() - lastDiscovery < VALIDATOR_DISCOVERY_INTERVAL_MS)) {
       return
     }
 
     this.#lastDiscovery = Date.now()
 
-    // the first discovery is delayed, so it never competes with the first requests
     setTimeout(() => {
-      void this.#discoverValidators().catch(() => {
-        // keep using the current nodes if discovery fails
-      })
+      void this.#discoverValidators().catch(() => {})
     }, lastDiscovery == null ? SEED_DISCOVERY_DELAY_MS : 0)
   }
 
-  /**
-   * Fetches the current validator set, healthchecks its nodes and replaces the seeds with
-   * the healthy validators. The checks run here, off the critical path, so the first requests
-   * are never delayed by them and the long-lived pool does not fill up with lagging nodes.
-   */
   async #discoverValidators (): Promise<void> {
     const { network } = this
     const quorumsInfo = await this.#fetchQuorumsInfo()
@@ -407,8 +357,6 @@ export default class GRPCConnectionPool implements GRPCPool {
         if (await isNodeHealthy(url, this.#minProtocolVersion)) {
           healthyValidators.push(url)
 
-          // Replace the seeds once enough validators are healthy, so a single slow node
-          // cannot hold the whole pool. Otherwise the seeds stay as a fallback.
           if (healthyValidators.length >= VALIDATOR_CHECK_MIN_HEALTHY) {
             this.dapiUrls = healthyValidators.slice(0, this.#poolLimit)
           }
@@ -419,9 +367,6 @@ export default class GRPCConnectionPool implements GRPCPool {
     await Promise.all(Array.from({ length: VALIDATOR_CHECK_CONCURRENCY }, async () => await checkValidator()))
   }
 
-  /**
-   * Reads the current quorums info from the first responding seed.
-   */
   async #fetchQuorumsInfo (): Promise<CurrentQuorumsInfo> {
     const winner = new AbortController()
 
@@ -437,9 +382,6 @@ export default class GRPCConnectionPool implements GRPCPool {
     }
   }
 
-  /**
-   * Waits for the pool initialization and returns a client connected to the next healthy node (round-robin)
-   */
   async getClient (abortController?: AbortController): Promise<PlatformClient> {
     // retry initialization if the previous attempt failed
     this.#initialization ??= this.#initializePool()
@@ -474,9 +416,6 @@ export default class GRPCConnectionPool implements GRPCPool {
     return client
   }
 
-  /**
-   * Bans the node that served the request of the client, e.g. when it returned an invalid proof
-   */
   banNode (client: PlatformClient): void {
     const url = this.#clientNodes.get(client)
 
@@ -485,10 +424,6 @@ export default class GRPCConnectionPool implements GRPCPool {
     }
   }
 
-  /**
-   * Unbans the node that served the request of the client and resets its ban period,
-   * should be called once the response of the node was successfully verified
-   */
   unbanNode (client: PlatformClient): void {
     const url = this.#clientNodes.get(client)
 
@@ -497,13 +432,8 @@ export default class GRPCConnectionPool implements GRPCPool {
     }
   }
 
-  #canExclude (): boolean {
-    // a single node is never excluded, otherwise the pool would have no nodes to send requests to
-    return this.dapiUrls.length + this.#fallbackUrls.length > 1
-  }
-
   #ban (url: string): void {
-    if (!this.#canExclude()) {
+    if (this.dapiUrls.length + this.#fallbackUrls.length <= 1) {
       return
     }
 
@@ -516,7 +446,7 @@ export default class GRPCConnectionPool implements GRPCPool {
   }
 
   #rateLimit (url: string, retryAfterMs?: number): void {
-    if (!this.#canExclude()) {
+    if (this.dapiUrls.length + this.#fallbackUrls.length <= 1) {
       return
     }
 
@@ -526,50 +456,32 @@ export default class GRPCConnectionPool implements GRPCPool {
     })
   }
 
-  #isExcluded (url: string): boolean {
-    const excludedUntil = this.#nodeStates.get(url)?.excludedUntil
-
-    return excludedUntil != null && excludedUntil > Date.now()
-  }
-
-  #isAvailable (url: string, exclude: string[]): boolean {
-    return !exclude.includes(url) && !this.#isExcluded(url)
-  }
-
-  /**
-   * Returns the next node in round-robin order, skipping the excluded and temporarily unavailable ones
-   */
   #nextNode (exclude: string[] = []): string | undefined {
+    const isAvailable = (url: string): boolean =>
+      !exclude.includes(url) && (this.#nodeStates.get(url)?.excludedUntil ?? 0) <= Date.now()
+
     for (let i = 0; i < this.dapiUrls.length; i++) {
-      // index+1 and drop to 0 when #nodeIndex == this.dapiUrls.length
       const url = this.dapiUrls[this.#nodeIndex++ % this.dapiUrls.length]
 
-      if (this.#isAvailable(url, exclude)) {
+      if (isAvailable(url)) {
         return url
       }
     }
 
-    // Every active node is excluded or already tried: promote a fallback seed into the pool.
-    // This keeps the first batch on the primary node while preserving failover.
-    const fallback = this.#fallbackUrls.find(url => this.#isAvailable(url, exclude))
+    const fallback = this.#fallbackUrls.find(isAvailable)
 
     if (fallback != null) {
       this.#promoteFallback(fallback)
-      return fallback
     }
 
-    return undefined
+    return fallback
   }
 
-  /**
-   * Creates a fetch for the client of the given node, that retries the request on other nodes
-   * if it failed with a network error or hit the node rate limit
-   */
   #createFetchWithRetry (dapiUrl: string, onNodeChange: (url: string) => void): typeof globalThis.fetch {
     return async (input, init) => {
       // transport always requests `${dapiUrl}/${service}/${method}`
       const methodPath = String(input).slice(dapiUrl.length)
-      // streams and long-polls wait for the node as long as it takes and are aborted only by the caller's signal
+      // streams and long-polls are aborted only by the caller's signal
       const hasDeadline = !methodPath.includes('subscribe') && !methodPath.includes('waitForStateTransitionResult')
       const outerSignal = init?.signal
       const triedUrls = [dapiUrl]
@@ -591,16 +503,14 @@ export default class GRPCConnectionPool implements GRPCPool {
         try {
           const response = await fetchWithDetails(`${nodeUrl}${methodPath}`, abortController != null ? { ...init, signal: abortController.signal } : init)
 
-          // rate limited: exclude the node until the limit expires and retry on another one
-          // shortcut: only the status and headers are checked, RESOURCE_EXHAUSTED from body trailers is not retried
-          if (isRateLimitResponse(response)) {
+          // shortcut: only headers are checked, RESOURCE_EXHAUSTED from body trailers is not retried
+          if (response.status === 429 || response.headers.get('grpc-status') === '8') {
             this.#rateLimit(nodeUrl, parseRetryAfter(response.headers.get('Retry-After')))
 
             const canRetry = outerSignal?.aborted !== true && retry < this.retries
             const nextUrl = canRetry ? this.#nextNode(triedUrls) : undefined
 
             if (nextUrl == null) {
-              // let the transport surface the original error
               return response
             }
 
@@ -614,23 +524,17 @@ export default class GRPCConnectionPool implements GRPCPool {
             continue
           }
 
-          // a served response clears the node state and its ban escalation
           this.#nodeStates.delete(nodeUrl)
-
-          // The first served request doubles as the seed healthcheck; start the
-          // background validator discovery only after it succeeded.
           this.#scheduleDiscovery()
 
           return response
         } catch (e) {
           // the deadline abort is retryable, the caller's abort is not
           const timedOut = abortController?.signal.aborted === true && outerSignal?.aborted !== true
-          // surface the expired deadline as a timeout error instead of a bare abort
           const error = timedOut
             ? Object.assign(new Error(`Request timed out after ${this.requestTimeout}ms`, { cause: e }), { name: 'TimeoutError' })
             : e
-          // state transition could already be received by the node,
-          // so broadcast is retried only if the connection was not established
+          // broadcast may already be received, so it is retried only if the connection was not established
           const isRetryable = methodPath.includes('broadcast') ? isConnectError(e) : (!isAbortError(e) || timedOut)
 
           if (!isRetryable || outerSignal?.aborted === true) {
