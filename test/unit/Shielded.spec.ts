@@ -338,6 +338,36 @@ describe('Shielded', () => {
       expect(stateTransition).toEqual(expect.any(StateTransitionWASM))
     }, 60000)
 
+    test('should be able to create a shieldFromIdentity transition', async () => {
+      const seed = randomBytes(32)
+      const recipient = OrchardAddressWASM.fromSeed(seed, COIN_TYPE, ACCOUNT)
+      const privateKey = new PrivateKeyWASM(randomBytes(32), 'testnet')
+      const signingKey = new IdentityPublicKeyWASM(
+        0,
+        Purpose.TRANSFER,
+        SecurityLevel.CRITICAL,
+        KeyType.ECDSA_SECP256K1,
+        false,
+        Buffer.from(privateKey.getPublicKey().bytes()).toString('hex')
+      )
+      const identity = new IdentityWASM(Buffer.from(randomBytes(32)).toString('hex'))
+      identity.addPublicKey(signingKey)
+      identity.balance = BigInt(1000000000000)
+
+      const stateTransition = await sdk.shielded.createStateTransition('shieldFromIdentity', {
+        identity,
+        recipient,
+        shieldAmount: BigInt(50000000),
+        nonce: BigInt(1),
+        signingKey,
+        privateKey,
+        userFeeIncrease: 0,
+        memo: 'shielded-memo-padded-to-32-bytes'
+      })
+
+      expect(stateTransition).toEqual(expect.any(StateTransitionWASM))
+    }, 60000)
+
     test('should be able to create a shieldedTransfer transition', async () => {
       const seed = randomBytes(32)
       const { spend, anchor, owner } = makeSpendableNote(seed, BigInt(10000000000))

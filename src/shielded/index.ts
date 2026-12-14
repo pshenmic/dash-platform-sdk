@@ -370,16 +370,17 @@ export class ShieldedController {
    *
    * 1) shield - transparent platform addresses -> pool (deposit)
    * 2) shieldFromAssetLock - asset lock -> pool (deposit)
-   * 3) shieldedWithdrawal - pool -> core L1 (spend)
-   * 4) unshield - pool -> platform identity balance (spend)
-   * 5) shieldedTransfer - pool -> pool (spend)
-   * 6) shieldedTransferMulti - pool -> pool, several recipients, each with its own memo (spend)
-   * 7) identityCreateFromShieldedPool - pool -> new identity (spend)
-   * 8) privateDocumentCreateFromShieldedPool - pool -> private document entries (spend, protocol v15+)
+   * 3) shieldFromIdentity - identity balance -> pool (deposit)
+   * 4) shieldedWithdrawal - pool -> core L1 (spend)
+   * 5) unshield - pool -> platform identity balance (spend)
+   * 6) shieldedTransfer - pool -> pool (spend)
+   * 7) shieldedTransferMulti - pool -> pool, several recipients, each with its own memo (spend)
+   * 8) identityCreateFromShieldedPool - pool -> new identity (spend)
+   * 9) privateDocumentCreateFromShieldedPool - pool -> private document entries (spend, protocol v15+)
    *
    * Spends require a {SpendableNoteWASM} witnessed against an on-chain anchor.
    *
-   * @param type {string} Type of the shielded transition, must be one of ('shield' | 'shieldFromAssetLock' | 'shieldedWithdrawal' | 'unshield' | 'shieldedTransfer' | 'shieldedTransferMulti' | 'identityCreateFromShieldedPool' | 'privateDocumentCreateFromShieldedPool')
+   * @param type {string} Type of the shielded transition, must be one of ('shield' | 'shieldFromAssetLock' | 'shieldFromIdentity' | 'shieldedWithdrawal' | 'unshield' | 'shieldedTransfer' | 'shieldedTransferMulti' | 'identityCreateFromShieldedPool' | 'privateDocumentCreateFromShieldedPool')
    * @param params {ShieldedTransitionParams} params
    *
    * @return {StateTransitionWASM}

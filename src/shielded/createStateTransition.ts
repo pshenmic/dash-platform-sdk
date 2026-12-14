@@ -13,6 +13,7 @@ import {
   IdentityCreateFromShieldedPoolParams,
   PrivateDocumentCreateFromShieldedPoolParams,
   ShieldFromAssetLockParams,
+  ShieldFromIdentityParams,
   ShieldParams,
   ShieldedTransferMultiParams,
   ShieldedTransferParams,
@@ -104,6 +105,23 @@ export default async function createStateTransition<K extends ShieldedTransition
         p.dummyOutputs,
         p.senderOvk,
         p.surplusOutput != null ? addressBytes(p.surplusOutput) : undefined,
+        platformVersion(p.platformVersion)
+      ))
+    }
+
+    case 'shieldFromIdentity': {
+      const p = params as ShieldFromIdentityParams
+
+      return StateTransitionWASM.fromBytes(await builder.shieldFromIdentity(
+        p.identity.bytes(),
+        p.recipient,
+        p.shieldAmount,
+        p.nonce,
+        p.signingKey.bytes(),
+        p.privateKey.bytes(),
+        p.userFeeIncrease,
+        memoBytes(p.memo, p.paymentRef),
+        p.senderOvk,
         platformVersion(p.platformVersion)
       ))
     }
