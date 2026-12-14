@@ -95,6 +95,12 @@ const rateLimitedResponse = (headers: Record<string, string> = {}, body?: { canc
   body
 }) as unknown as Response
 
+const quotaResponse = (limit: number, remaining: number, reset: number): Response => ({
+  ok: true,
+  status: 200,
+  headers: new Headers({ 'ratelimit-limit': String(limit), 'ratelimit-remaining': String(remaining), 'ratelimit-reset': String(reset) })
+}) as unknown as Response
+
 const waitFor = async (condition: () => boolean): Promise<void> => {
   for (let i = 0; i < 100; i++) {
     if (condition()) {
@@ -284,6 +290,26 @@ describe('GRPCConnectionPool', () => {
       await expectExcludedFor({ 'ratelimit-reset': '86400' }, 5 * 60 * 1000)
     })
 
+    it('should ignore malformed quota headers', async () => {
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
+      const client = await pool.getClient() as unknown as MockClient
+
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'ratelimit-limit': 'abc', 'ratelimit-remaining': 'abc', 'ratelimit-reset': 'abc' })
+      } as unknown as Response)
+
+      await client.fetch(`${NODE_A}${METHOD_PATH}`)
+
+      const urls = [
+        (await pool.getClient() as unknown as MockClient).url,
+        (await pool.getClient() as unknown as MockClient).url
+      ]
+
+      expect(urls).toEqual([NODE_B, NODE_A])
+    })
+
     it('should return the rate limit response when there is no other node', async () => {
       const pool = new GRPCConnectionPool('testnet', { dapiUrl: NODE_A })
       const client = await pool.getClient() as unknown as MockClient
@@ -293,6 +319,44 @@ describe('GRPCConnectionPool', () => {
 
       await expect(client.fetch(`${NODE_A}${METHOD_PATH}`)).resolves.toBe(response)
       expect(fetchSpy).toHaveBeenCalledTimes(1)
+    })
+
+    it('should prefer nodes with more remaining quota', async () => {
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
+      const random = jest.spyOn(Math, 'random')
+
+      const clientA = await pool.getClient() as unknown as MockClient
+      fetchSpy.mockResolvedValueOnce(quotaResponse(150, 150, 30))
+      await clientA.fetch(`${NODE_A}${METHOD_PATH}`)
+
+      random.mockReturnValueOnce(0.99)
+      const clientB = await pool.getClient() as unknown as MockClient
+      fetchSpy.mockResolvedValueOnce(quotaResponse(150, 0, 30))
+      await clientB.fetch(`${NODE_B}${METHOD_PATH}`)
+
+      random.mockReturnValue(0)
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
+    })
+
+    it('should randomize between nodes with the same quota', async () => {
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
+      const random = jest.spyOn(Math, 'random')
+
+      const clientA = await pool.getClient() as unknown as MockClient
+      fetchSpy.mockResolvedValueOnce(quotaResponse(150, 150, 30))
+      await clientA.fetch(`${NODE_A}${METHOD_PATH}`)
+
+      random.mockReturnValueOnce(0.99)
+      const clientB = await pool.getClient() as unknown as MockClient
+      fetchSpy.mockResolvedValueOnce(quotaResponse(150, 150, 30))
+      await clientB.fetch(`${NODE_B}${METHOD_PATH}`)
+
+      random.mockReturnValue(0)
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
+
+      random.mockReturnValue(0.99)
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_B)
     })
   })
 

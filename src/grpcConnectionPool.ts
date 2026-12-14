@@ -15,6 +15,8 @@ const RETRY_DELAY_MS = 10
 const NODE_BASE_BAN_PERIOD_MS = 60 * 1000
 const NODE_DEFAULT_RATE_LIMIT_MS = 60 * 1000
 const NODE_MAX_RATE_LIMIT_MS = 5 * 60 * 1000
+// nodes within this share of the best quota are treated as equal, so the choice stays random
+const NODE_QUOTA_TOLERANCE = 0.2
 
 const SEED_DISCOVERY_DELAY_MS = 2500
 const SEED_DISCOVERY_TIMEOUT_MS = 3000
@@ -208,6 +210,42 @@ const shuffle = <T>(array: T[]): T[] => {
   return result
 }
 
+interface Quota {
+  limit: number
+  remaining: number
+  resetAt: number
+}
+
+interface NodeState {
+  bannedTimes: number
+  excludedUntil: number
+  quota?: Quota
+}
+
+const parseQuota = (headers: Headers): Quota | undefined => {
+  const limit = headers.get('ratelimit-limit')
+  const remaining = headers.get('ratelimit-remaining')
+
+  if (limit == null || remaining == null) {
+    return undefined
+  }
+
+  const limitValue = Number(limit)
+  const remainingValue = Number(remaining)
+
+  if (!Number.isFinite(limitValue) || limitValue <= 0 || !Number.isFinite(remainingValue) || remainingValue < 0) {
+    return undefined
+  }
+
+  const reset = Number(headers.get('ratelimit-reset'))
+
+  return {
+    limit: limitValue,
+    remaining: remainingValue,
+    resetAt: Number.isFinite(reset) && reset > 0 ? Date.now() + reset * 1000 : Infinity
+  }
+}
+
 export default class GRPCConnectionPool implements GRPCPool {
   network: Network
   dapiUrls: string[] = []
@@ -219,11 +257,11 @@ export default class GRPCConnectionPool implements GRPCPool {
   #poolLimit: number
   #dapiUrl?: string | string[]
   #minProtocolVersion?: number
-  #nodeIndex = 0
+  #lastNode?: string
   #initialization?: Promise<void>
   #lastDiscovery?: number
   #fallbackUrls: string[] = []
-  #nodeStates = new Map<string, { bannedTimes: number, excludedUntil: number }>()
+  #nodeStates = new Map<string, NodeState>()
   #clientNodes = new WeakMap<PlatformClient, string>()
 
   constructor (network: Network, grpcOptions?: GRPCOptions) {
@@ -411,7 +449,30 @@ export default class GRPCConnectionPool implements GRPCPool {
     const url = this.#clientNodes.get(client)
 
     if (url != null) {
-      this.#nodeStates.delete(url)
+      this.#resetNode(url)
+    }
+  }
+
+  #state (url: string): NodeState {
+    const state = this.#nodeStates.get(url)
+
+    if (state != null) {
+      return state
+    }
+
+    const created: NodeState = { bannedTimes: 0, excludedUntil: 0 }
+
+    this.#nodeStates.set(url, created)
+
+    return created
+  }
+
+  #resetNode (url: string): void {
+    const state = this.#nodeStates.get(url)
+
+    if (state != null) {
+      state.bannedTimes = 0
+      state.excludedUntil = 0
     }
   }
 
@@ -420,12 +481,10 @@ export default class GRPCConnectionPool implements GRPCPool {
       return
     }
 
-    const bannedTimes = this.#nodeStates.get(url)?.bannedTimes ?? 0
+    const state = this.#state(url)
 
-    this.#nodeStates.set(url, {
-      bannedTimes: bannedTimes + 1,
-      excludedUntil: Date.now() + NODE_BASE_BAN_PERIOD_MS * Math.exp(bannedTimes)
-    })
+    state.excludedUntil = Date.now() + NODE_BASE_BAN_PERIOD_MS * Math.exp(state.bannedTimes)
+    state.bannedTimes++
   }
 
   #rateLimit (url: string, retryAfterMs?: number): void {
@@ -433,31 +492,64 @@ export default class GRPCConnectionPool implements GRPCPool {
       return
     }
 
-    this.#nodeStates.set(url, {
-      bannedTimes: this.#nodeStates.get(url)?.bannedTimes ?? 0,
-      excludedUntil: Date.now() + Math.min(retryAfterMs ?? NODE_DEFAULT_RATE_LIMIT_MS, NODE_MAX_RATE_LIMIT_MS)
-    })
+    this.#state(url).excludedUntil = Date.now() + Math.min(retryAfterMs ?? NODE_DEFAULT_RATE_LIMIT_MS, NODE_MAX_RATE_LIMIT_MS)
+  }
+
+  #isAvailable (url: string, exclude: string[]): boolean {
+    return !exclude.includes(url) && (this.#nodeStates.get(url)?.excludedUntil ?? 0) <= Date.now()
+  }
+
+  #recordQuota (url: string, headers: Headers): void {
+    const quota = parseQuota(headers)
+
+    if (quota != null) {
+      this.#state(url).quota = quota
+    }
+  }
+
+  #quotaRatio (url: string): number | undefined {
+    const quota = this.#nodeStates.get(url)?.quota
+
+    if (quota == null) {
+      return undefined
+    }
+
+    return (Date.now() >= quota.resetAt ? quota.limit : quota.remaining) / quota.limit
   }
 
   #nextNode (exclude: string[] = []): string | undefined {
-    const isAvailable = (url: string): boolean =>
-      !exclude.includes(url) && (this.#nodeStates.get(url)?.excludedUntil ?? 0) <= Date.now()
+    const available = this.dapiUrls.filter(url => this.#isAvailable(url, exclude))
 
-    for (let i = 0; i < this.dapiUrls.length; i++) {
-      const url = this.dapiUrls[this.#nodeIndex++ % this.dapiUrls.length]
+    if (available.length === 0) {
+      const fallback = this.#fallbackUrls.find(url => this.#isAvailable(url, exclude))
 
-      if (isAvailable(url)) {
-        return url
+      if (fallback != null) {
+        this.#promoteFallback(fallback)
       }
+
+      return fallback
     }
 
-    const fallback = this.#fallbackUrls.find(isAvailable)
+    const url = this.#selectNode(available)
 
-    if (fallback != null) {
-      this.#promoteFallback(fallback)
+    this.#lastNode = url
+
+    return url
+  }
+
+  #selectNode (available: string[]): string {
+    const ratios = available.map(url => this.#quotaRatio(url))
+
+    if (ratios.every(ratio => ratio == null)) {
+      const previous = this.#lastNode == null ? -1 : available.indexOf(this.#lastNode)
+
+      return available[(previous + 1) % available.length]
     }
 
-    return fallback
+    const best = Math.max(...ratios.map(ratio => ratio ?? 1))
+    const candidates = available.filter((_url, i) => (ratios[i] ?? 1) >= best * (1 - NODE_QUOTA_TOLERANCE))
+
+    return candidates[Math.floor(Math.random() * candidates.length)]
   }
 
   #createFetchWithRetry (dapiUrl: string, onNodeChange: (url: string) => void): typeof globalThis.fetch {
@@ -486,6 +578,8 @@ export default class GRPCConnectionPool implements GRPCPool {
         try {
           const response = await fetchWithDetails(`${nodeUrl}${methodPath}`, abortController != null ? { ...init, signal: abortController.signal } : init)
 
+          this.#recordQuota(nodeUrl, response.headers)
+
           // shortcut: only headers are checked, RESOURCE_EXHAUSTED from body trailers is not retried
           if (response.status === 429 || response.headers.get('grpc-status') === '8') {
             const reset = Number(response.headers.get('ratelimit-reset'))
@@ -509,7 +603,7 @@ export default class GRPCConnectionPool implements GRPCPool {
             continue
           }
 
-          this.#nodeStates.delete(nodeUrl)
+          this.#resetNode(nodeUrl)
           this.#scheduleDiscovery()
 
           return response
