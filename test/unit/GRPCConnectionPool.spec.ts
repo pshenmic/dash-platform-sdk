@@ -321,41 +321,41 @@ describe('GRPCConnectionPool', () => {
       expect(fetchSpy).toHaveBeenCalledTimes(1)
     })
 
-    it('should prefer nodes with more remaining quota', async () => {
+    it('should give nodes with more remaining quota more turns', async () => {
       const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
-      const random = jest.spyOn(Math, 'random')
 
-      const clientA = await pool.getClient() as unknown as MockClient
+      jest.spyOn(Math, 'random').mockReturnValue(0.5)
+
+      const clientA = await pool.getClient()
       fetchSpy.mockResolvedValueOnce(quotaResponse(150, 150, 30))
-      await clientA.fetch(`${NODE_A}${METHOD_PATH}`)
+      await (clientA as unknown as MockClient).fetch(`${NODE_A}${METHOD_PATH}`)
 
-      random.mockReturnValueOnce(0.99)
-      const clientB = await pool.getClient() as unknown as MockClient
+      pool.banNode(clientA)
+      const clientB = await pool.getClient()
       fetchSpy.mockResolvedValueOnce(quotaResponse(150, 0, 30))
-      await clientB.fetch(`${NODE_B}${METHOD_PATH}`)
+      await (clientB as unknown as MockClient).fetch(`${NODE_B}${METHOD_PATH}`)
+      pool.unbanNode(clientA)
 
-      random.mockReturnValue(0)
       expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
       expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
     })
 
-    it('should randomize between nodes with the same quota', async () => {
+    it('should round-robin nodes with the same quota', async () => {
       const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
-      const random = jest.spyOn(Math, 'random')
 
-      const clientA = await pool.getClient() as unknown as MockClient
+      jest.spyOn(Math, 'random').mockReturnValue(0.5)
+
+      const clientA = await pool.getClient()
       fetchSpy.mockResolvedValueOnce(quotaResponse(150, 150, 30))
-      await clientA.fetch(`${NODE_A}${METHOD_PATH}`)
+      await (clientA as unknown as MockClient).fetch(`${NODE_A}${METHOD_PATH}`)
 
-      random.mockReturnValueOnce(0.99)
-      const clientB = await pool.getClient() as unknown as MockClient
+      pool.banNode(clientA)
+      const clientB = await pool.getClient()
       fetchSpy.mockResolvedValueOnce(quotaResponse(150, 150, 30))
-      await clientB.fetch(`${NODE_B}${METHOD_PATH}`)
+      await (clientB as unknown as MockClient).fetch(`${NODE_B}${METHOD_PATH}`)
+      pool.unbanNode(clientA)
 
-      random.mockReturnValue(0)
       expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
-
-      random.mockReturnValue(0.99)
       expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_B)
     })
   })

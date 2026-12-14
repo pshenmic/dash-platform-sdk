@@ -15,8 +15,8 @@ const RETRY_DELAY_MS = 10
 const NODE_BASE_BAN_PERIOD_MS = 60 * 1000
 const NODE_DEFAULT_RATE_LIMIT_MS = 60 * 1000
 const NODE_MAX_RATE_LIMIT_MS = 5 * 60 * 1000
-// nodes within this share of the best quota are treated as equal, so the choice stays random
-const NODE_QUOTA_TOLERANCE = 0.2
+// random spread of the quota weight, so the choice is not deterministic
+const NODE_QUOTA_JITTER = 0.2
 
 const SEED_DISCOVERY_DELAY_MS = 2500
 const SEED_DISCOVERY_TIMEOUT_MS = 3000
@@ -219,6 +219,7 @@ interface Quota {
 interface NodeState {
   bannedTimes: number
   excludedUntil: number
+  weight: number
   quota?: Quota
 }
 
@@ -460,7 +461,7 @@ export default class GRPCConnectionPool implements GRPCPool {
       return state
     }
 
-    const created: NodeState = { bannedTimes: 0, excludedUntil: 0 }
+    const created: NodeState = { bannedTimes: 0, excludedUntil: 0, weight: 0 }
 
     this.#nodeStates.set(url, created)
 
@@ -485,6 +486,7 @@ export default class GRPCConnectionPool implements GRPCPool {
 
     state.excludedUntil = Date.now() + NODE_BASE_BAN_PERIOD_MS * Math.exp(state.bannedTimes)
     state.bannedTimes++
+    state.weight = 0
   }
 
   #rateLimit (url: string, retryAfterMs?: number): void {
@@ -492,7 +494,10 @@ export default class GRPCConnectionPool implements GRPCPool {
       return
     }
 
-    this.#state(url).excludedUntil = Date.now() + Math.min(retryAfterMs ?? NODE_DEFAULT_RATE_LIMIT_MS, NODE_MAX_RATE_LIMIT_MS)
+    const state = this.#state(url)
+
+    state.excludedUntil = Date.now() + Math.min(retryAfterMs ?? NODE_DEFAULT_RATE_LIMIT_MS, NODE_MAX_RATE_LIMIT_MS)
+    state.weight = 0
   }
 
   #isAvailable (url: string, exclude: string[]): boolean {
@@ -541,15 +546,41 @@ export default class GRPCConnectionPool implements GRPCPool {
     const ratios = available.map(url => this.#quotaRatio(url))
 
     if (ratios.every(ratio => ratio == null)) {
-      const previous = this.#lastNode == null ? -1 : available.indexOf(this.#lastNode)
-
-      return available[(previous + 1) % available.length]
+      return this.#roundRobin(available)
     }
 
-    const best = Math.max(...ratios.map(ratio => ratio ?? 1))
-    const candidates = available.filter((_url, i) => (ratios[i] ?? 1) >= best * (1 - NODE_QUOTA_TOLERANCE))
+    const weights = ratios.map(ratio => ratio == null
+      ? 1
+      : ratio * (1 + (Math.random() * 2 - 1) * NODE_QUOTA_JITTER))
+    const total = weights.reduce((sum, weight) => sum + weight, 0)
 
-    return candidates[Math.floor(Math.random() * candidates.length)]
+    if (total === 0) {
+      return this.#roundRobin(available)
+    }
+
+    let selected = 0
+    let selectedWeight = -Infinity
+
+    for (let i = 0; i < available.length; i++) {
+      const state = this.#state(available[i])
+
+      state.weight += weights[i]
+
+      if (state.weight > selectedWeight) {
+        selected = i
+        selectedWeight = state.weight
+      }
+    }
+
+    this.#state(available[selected]).weight -= total
+
+    return available[selected]
+  }
+
+  #roundRobin (available: string[]): string {
+    const previous = this.#lastNode == null ? -1 : available.indexOf(this.#lastNode)
+
+    return available[(previous + 1) % available.length]
   }
 
   #createFetchWithRetry (dapiUrl: string, onNodeChange: (url: string) => void): typeof globalThis.fetch {
