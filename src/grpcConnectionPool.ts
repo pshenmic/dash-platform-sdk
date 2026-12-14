@@ -7,12 +7,30 @@ import { fetchWithDetails } from './utils/fetchWithDetails.js'
 import { LATEST_PLATFORM_VERSION, MIN_PROTOCOL_VERSION } from './constants.js'
 import sleep from './utils/sleep.js'
 
-const GRPC_DEFAULT_POOL_LIMIT = 15
 const GRPC_DEFAULT_CONNECT_RETRIES = 5
+const GRPC_DEFAULT_POOL_LIMIT = 15
+const GRPC_DEFAULT_REQUEST_TIMEOUT_MS = 10 * 1000
+const RETRY_DELAY_MS = 10
+
 // first ban lasts 60 seconds, every next ban without a successful request in between lasts e times longer
 const NODE_BASE_BAN_PERIOD_MS = 60 * 1000
-const RETRY_DELAY_MS = 10
-const GRPC_DEFAULT_REQUEST_TIMEOUT_MS = 10 * 1000
+const NODE_DEFAULT_RATE_LIMIT_MS = 60 * 1000
+// a wrong node clock or header value must not park a node for hours
+const NODE_MAX_RATE_LIMIT_MS = 5 * 60 * 1000
+
+// Seeds bootstrap the pool without blocking init. Validator discovery runs after the first
+// successful request, so it never competes with the first queries.
+const SEED_DISCOVERY_DELAY_MS = 2500
+const SEED_DISCOVERY_TIMEOUT_MS = 3000
+// the pool re-reads validators on use once this interval has passed, so idle pools do no work
+const VALIDATOR_DISCOVERY_INTERVAL_MS = 10 * 60 * 1000
+
+const VALIDATOR_CHECK_CONCURRENCY = 2
+// platform produces empty blocks every 3 minutes, so a healthy chain is never older than that
+const VALIDATOR_CHECK_MAX_BLOCK_AGE_MS = 10 * 60 * 1000
+// The pool keeps serving requests with the seeds until this many validators are healthy.
+const VALIDATOR_CHECK_MIN_HEALTHY = 2
+const VALIDATOR_CHECK_TIMEOUT_MS = 5000
 
 export interface GRPCOptions {
   poolLimit?: number
@@ -99,20 +117,28 @@ const DAPI_PORTS = {
   mainnet: 443
 }
 
-// Seeds bootstrap the pool without blocking init. Validator discovery runs after the first
-// successful request, so it never competes with the first queries.
-const SEED_DISCOVERY_TIMEOUT_MS = 3000
-const SEED_DISCOVERY_DELAY_MS = 2500
-
-const VALIDATOR_CHECK_TIMEOUT_MS = 5000
-// platform produces empty blocks every 3 minutes, so a healthy chain is never older than that
-const VALIDATOR_CHECK_MAX_BLOCK_AGE_MS = 10 * 60 * 1000
-// The pool keeps serving requests with the seeds until this many validators are healthy.
-const VALIDATOR_CHECK_MIN_HEALTHY = 2
-// Validators are healthchecked a small window at a time to avoid a request burst.
-const VALIDATOR_CHECK_CONCURRENCY = 2
-
 const isAbortError = (error: unknown): boolean => error instanceof Error && error.name === 'AbortError'
+
+// Retry-After is either a number of seconds or an HTTP date
+const parseRetryAfter = (value: string | null): number | undefined => {
+  if (value == null) {
+    return undefined
+  }
+
+  const seconds = Number(value)
+
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1000
+  }
+
+  const date = Date.parse(value)
+
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now())
+}
+
+// HTTP 429, or grpc RESOURCE_EXHAUSTED (8) returned in headers of a trailers-only response
+const isRateLimitResponse = (response: Response): boolean =>
+  response.status === 429 || response.headers.get('grpc-status') === '8'
 
 // errors raised before the request is sent to the node, so it is always safe to send it to another node
 const CONNECT_ERROR_CODES = ['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'ENETDOWN']
@@ -226,22 +252,24 @@ const shuffle = <T>(array: T[]): T[] => {
 }
 
 export default class GRPCConnectionPool implements GRPCPool {
-  dapiUrls: string[] = []
   network: Network
-  #poolLimit: number
-  #dapiUrl?: string | string[]
-  #minProtocolVersion?: number
+  dapiUrls: string[] = []
   readonly retries: number
   readonly requestTimeout: number
   proofs?: boolean
   protocolVersion: number
+
+  #poolLimit: number
+  #dapiUrl?: string | string[]
+  #minProtocolVersion?: number
   #nodeIndex = 0
   #initialization?: Promise<void>
-  #discoveryScheduled = false
+  // validator discovery is re-run on use after VALIDATOR_DISCOVERY_INTERVAL_MS
+  #lastDiscovery?: number
   // Known seeds that are not in the active pool yet, used only when the active nodes fail
   #fallbackUrls: string[] = []
-  // ban state of nodes that failed with a retryable error, banned nodes are skipped on node selection
-  #bans = new Map<string, { bannedTimes: number, bannedUntil: number }>()
+  // per-node ban escalation and the time the node is skipped until
+  #nodeStates = new Map<string, { bannedTimes: number, excludedUntil: number }>()
   // node that served (or is serving) the request of the client
   #clientNodes = new WeakMap<PlatformClient, string>()
 
@@ -328,21 +356,28 @@ export default class GRPCConnectionPool implements GRPCPool {
   }
 
   /**
-   * Starts validator discovery once, after the first request had a chance to complete.
-   * It is a background job: the pool keeps serving requests from the seeds meanwhile.
+   * Discovers validators after the first request and re-runs it on use once the interval has passed.
+   * Nothing is scheduled while the pool is idle, so a replaced pool does not keep polling.
    */
   #scheduleDiscovery (): void {
-    if (this.#discoveryScheduled || this.#dapiUrl != null) {
+    if (this.#dapiUrl != null) {
       return
     }
 
-    this.#discoveryScheduled = true
+    const lastDiscovery = this.#lastDiscovery
 
+    if (lastDiscovery != null && Date.now() - lastDiscovery < VALIDATOR_DISCOVERY_INTERVAL_MS) {
+      return
+    }
+
+    this.#lastDiscovery = Date.now()
+
+    // the first discovery is delayed, so it never competes with the first requests
     setTimeout(() => {
       void this.#discoverValidators().catch(() => {
-        // keep using the seeds if discovery fails
+        // keep using the current nodes if discovery fails
       })
-    }, SEED_DISCOVERY_DELAY_MS)
+    }, lastDiscovery == null ? SEED_DISCOVERY_DELAY_MS : 0)
   }
 
   /**
@@ -429,7 +464,7 @@ export default class GRPCConnectionPool implements GRPCPool {
     const dapiUrl = this.#nextNode()
 
     if (dapiUrl == null) {
-      throw new Error(`All ${this.dapiUrls.length} DAPI nodes are temporarily banned, no available nodes to send the request to`)
+      throw new Error(`All ${this.dapiUrls.length} DAPI nodes are temporarily banned or rate limited, no available nodes to send the request to`)
     }
 
     const client: PlatformClient = createClient(dapiUrl, abortController, this.#createFetchWithRetry(dapiUrl, url => this.#clientNodes.set(client, url)))
@@ -440,8 +475,7 @@ export default class GRPCConnectionPool implements GRPCPool {
   }
 
   /**
-   * Bans the node that served the request of the client, e.g. when it returned an invalid proof.
-   * The first ban lasts 60 seconds, every next ban lasts e times longer, until the node is unbanned
+   * Bans the node that served the request of the client, e.g. when it returned an invalid proof
    */
   banNode (client: PlatformClient): void {
     const url = this.#clientNodes.get(client)
@@ -459,47 +493,65 @@ export default class GRPCConnectionPool implements GRPCPool {
     const url = this.#clientNodes.get(client)
 
     if (url != null) {
-      this.#bans.delete(url)
+      this.#nodeStates.delete(url)
     }
+  }
+
+  #canExclude (): boolean {
+    // a single node is never excluded, otherwise the pool would have no nodes to send requests to
+    return this.dapiUrls.length + this.#fallbackUrls.length > 1
   }
 
   #ban (url: string): void {
-    // a single node is never banned, otherwise the pool would have no nodes to send requests to
-    if (this.dapiUrls.length + this.#fallbackUrls.length <= 1) {
+    if (!this.#canExclude()) {
       return
     }
 
-    const bannedTimes = this.#bans.get(url)?.bannedTimes ?? 0
+    const bannedTimes = this.#nodeStates.get(url)?.bannedTimes ?? 0
 
-    this.#bans.set(url, {
+    this.#nodeStates.set(url, {
       bannedTimes: bannedTimes + 1,
-      bannedUntil: Date.now() + NODE_BASE_BAN_PERIOD_MS * Math.exp(bannedTimes)
+      excludedUntil: Date.now() + NODE_BASE_BAN_PERIOD_MS * Math.exp(bannedTimes)
     })
   }
 
-  #isBanned (url: string): boolean {
-    const ban = this.#bans.get(url)
+  #rateLimit (url: string, retryAfterMs?: number): void {
+    if (!this.#canExclude()) {
+      return
+    }
 
-    return ban != null && ban.bannedUntil > Date.now()
+    this.#nodeStates.set(url, {
+      bannedTimes: this.#nodeStates.get(url)?.bannedTimes ?? 0,
+      excludedUntil: Date.now() + Math.min(retryAfterMs ?? NODE_DEFAULT_RATE_LIMIT_MS, NODE_MAX_RATE_LIMIT_MS)
+    })
+  }
+
+  #isExcluded (url: string): boolean {
+    const excludedUntil = this.#nodeStates.get(url)?.excludedUntil
+
+    return excludedUntil != null && excludedUntil > Date.now()
+  }
+
+  #isAvailable (url: string, exclude: string[]): boolean {
+    return !exclude.includes(url) && !this.#isExcluded(url)
   }
 
   /**
-   * Returns the next node from the pool in round-robin order, skipping the excluded and banned nodes.
-   * Every request and every retry moves to the next node, so the load is spread evenly
+   * Returns the next node in round-robin order, skipping the excluded and temporarily unavailable ones
    */
   #nextNode (exclude: string[] = []): string | undefined {
     for (let i = 0; i < this.dapiUrls.length; i++) {
       // index+1 and drop to 0 when #nodeIndex == this.dapiUrls.length
       const url = this.dapiUrls[this.#nodeIndex++ % this.dapiUrls.length]
 
-      if (!exclude.includes(url) && !this.#isBanned(url)) {
+      if (this.#isAvailable(url, exclude)) {
         return url
       }
     }
 
-    // Every active node is banned or already tried: promote a fallback seed into the pool.
+    // Every active node is excluded or already tried: promote a fallback seed into the pool.
     // This keeps the first batch on the primary node while preserving failover.
-    const fallback = this.#fallbackUrls.find(url => !exclude.includes(url) && !this.#isBanned(url))
+    const fallback = this.#fallbackUrls.find(url => this.#isAvailable(url, exclude))
 
     if (fallback != null) {
       this.#promoteFallback(fallback)
@@ -510,9 +562,8 @@ export default class GRPCConnectionPool implements GRPCPool {
   }
 
   /**
-   * Creates a fetch for the client of the given node, that retries the request
-   * on other nodes from the pool if it failed with a network error.
-   * The failed node is banned, `onNodeChange` is called with the node the request is retried on
+   * Creates a fetch for the client of the given node, that retries the request on other nodes
+   * if it failed with a network error or hit the node rate limit
    */
   #createFetchWithRetry (dapiUrl: string, onNodeChange: (url: string) => void): typeof globalThis.fetch {
     return async (input, init) => {
@@ -540,8 +591,31 @@ export default class GRPCConnectionPool implements GRPCPool {
         try {
           const response = await fetchWithDetails(`${nodeUrl}${methodPath}`, abortController != null ? { ...init, signal: abortController.signal } : init)
 
-          // a successful request resets the ban escalation of the node
-          this.#bans.delete(nodeUrl)
+          // rate limited: exclude the node until the limit expires and retry on another one
+          // shortcut: only the status and headers are checked, RESOURCE_EXHAUSTED from body trailers is not retried
+          if (isRateLimitResponse(response)) {
+            this.#rateLimit(nodeUrl, parseRetryAfter(response.headers.get('Retry-After')))
+
+            const canRetry = outerSignal?.aborted !== true && retry < this.retries
+            const nextUrl = canRetry ? this.#nextNode(triedUrls) : undefined
+
+            if (nextUrl == null) {
+              // let the transport surface the original error
+              return response
+            }
+
+            // release the connection instead of waiting for GC
+            await response.body?.cancel().catch(() => {})
+
+            triedUrls.push(nextUrl)
+            nodeUrl = nextUrl
+            onNodeChange(nextUrl)
+
+            continue
+          }
+
+          // a served response clears the node state and its ban escalation
+          this.#nodeStates.delete(nodeUrl)
 
           // The first served request doubles as the seed healthcheck; start the
           // background validator discovery only after it succeeded.

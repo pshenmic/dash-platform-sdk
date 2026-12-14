@@ -1,6 +1,8 @@
 import GRPCConnectionPool from '../../src/grpcConnectionPool.js'
 import { DashPlatformSDK } from '../../src/DashPlatformSDK.js'
 
+let mockQuorumsInfoCalls = 0
+
 jest.mock('@protobuf-ts/grpcweb-transport', () => ({
   GrpcWebFetchTransport: class {
     options: { baseUrl: string, abort?: AbortSignal, fetch: typeof globalThis.fetch }
@@ -21,6 +23,32 @@ jest.mock('../../proto/generated/platform.client.js', () => ({
       this.url = transport.options.baseUrl
       this.fetch = transport.options.fetch
       this.signal = transport.options.abort
+    }
+
+    async getCurrentQuorumsInfo (): Promise<{ response: Record<string, unknown> }> {
+      mockQuorumsInfoCalls++
+
+      return {
+        response: {
+          version: {
+            oneofKind: 'v0',
+            v0: {
+              quorumHashes: [],
+              currentQuorumHash: new Uint8Array(),
+              validatorSets: [{
+                quorumHash: new Uint8Array(),
+                coreHeight: 1,
+                members: [
+                  { proTxHash: new Uint8Array(), nodeIp: '10.0.0.9', isBanned: false },
+                  { proTxHash: new Uint8Array(), nodeIp: '10.0.0.10', isBanned: false }
+                ],
+                thresholdPublicKey: new Uint8Array()
+              }],
+              lastBlockProposer: new Uint8Array()
+            }
+          }
+        }
+      }
     }
 
     async getStatus (): Promise<{ response: Record<string, unknown> }> {
@@ -51,14 +79,21 @@ interface MockClient {
 const NODE_A = 'https://10.0.0.1:1443'
 const NODE_B = 'https://10.0.0.2:1443'
 
+const TESTNET_SEED_A = 'https://153.80.206.232:1443'
+
 const METHOD_PATH = '/org.dash.platform.dapi.v0.Platform/getStatus'
 const BROADCAST_PATH = '/org.dash.platform.dapi.v0.Platform/broadcastStateTransition'
 const STREAM_PATH = '/org.dash.platform.dapi.v0.Platform/subscribeToBlockHeadersWithChainLocks'
 const LONG_POLL_PATH = '/org.dash.platform.dapi.v0.Platform/waitForStateTransitionResult'
 
-const OK_RESPONSE = { ok: true } as unknown as Response
+const OK_RESPONSE = { ok: true, status: 200, headers: new Headers() } as unknown as Response
 
-const TESTNET_SEED_A = 'https://153.80.206.232:1443'
+const rateLimitedResponse = (retryAfter?: string, body?: { cancel: () => Promise<void> }): Response => ({
+  ok: false,
+  status: 429,
+  headers: new Headers(retryAfter != null ? { 'Retry-After': retryAfter } : {}),
+  body
+}) as unknown as Response
 
 const waitFor = async (condition: () => boolean): Promise<void> => {
   for (let i = 0; i < 100; i++) {
@@ -88,6 +123,7 @@ describe('GRPCConnectionPool', () => {
 
   beforeEach(() => {
     fetchSpy = jest.spyOn(globalThis, 'fetch')
+    mockQuorumsInfoCalls = 0
   })
 
   afterEach(() => {
@@ -168,7 +204,7 @@ describe('GRPCConnectionPool', () => {
 
       const response = await client.fetch(`${NODE_A}${METHOD_PATH}`, { method: 'POST' })
 
-      expect(response).toEqual({ ok: true })
+      expect(response).toBe(OK_RESPONSE)
       expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual([`${NODE_A}${METHOD_PATH}`, `${NODE_B}${METHOD_PATH}`])
       expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_B)
     })
@@ -182,6 +218,152 @@ describe('GRPCConnectionPool', () => {
       await expect(client.fetch(`${NODE_A}${METHOD_PATH}`)).rejects.toThrow('The operation was aborted')
       expect(fetchSpy).toHaveBeenCalledTimes(1)
     })
+  })
+
+  describe('rate limit', () => {
+    it('should retry on the next node and skip the rate limited one until Retry-After', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
+      const client = await pool.getClient() as unknown as MockClient
+      const body = { cancel: jest.fn().mockResolvedValue(undefined) }
+
+      fetchSpy
+        .mockResolvedValueOnce(rateLimitedResponse('30', body))
+        .mockResolvedValueOnce(OK_RESPONSE)
+
+      const response = await client.fetch(`${NODE_A}${METHOD_PATH}`)
+
+      expect(response).toBe(OK_RESPONSE)
+      expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual([`${NODE_A}${METHOD_PATH}`, `${NODE_B}${METHOD_PATH}`])
+      // the refused response is released instead of waiting for GC
+      expect(body.cancel).toHaveBeenCalled()
+
+      // NODE_A is skipped until the limit expires
+      now.mockReturnValue(1_000_000 + 29_000)
+
+      const limited = [
+        (await pool.getClient() as unknown as MockClient).url,
+        (await pool.getClient() as unknown as MockClient).url
+      ]
+
+      expect(limited).toEqual([NODE_B, NODE_B])
+
+      // and is returned to the pool afterwards
+      now.mockReturnValue(1_000_000 + 31_000)
+
+      const restored = [
+        (await pool.getClient() as unknown as MockClient).url,
+        (await pool.getClient() as unknown as MockClient).url
+      ]
+
+      expect(restored).toContain(NODE_A)
+    })
+
+    it('should treat a grpc-status RESOURCE_EXHAUSTED response as a rate limit', async () => {
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
+      const client = await pool.getClient() as unknown as MockClient
+
+      fetchSpy
+        .mockResolvedValueOnce({ ok: true, status: 200, headers: new Headers({ 'grpc-status': '8' }) } as unknown as Response)
+        .mockResolvedValueOnce(OK_RESPONSE)
+
+      await expect(client.fetch(`${NODE_A}${METHOD_PATH}`)).resolves.toBe(OK_RESPONSE)
+      expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual([`${NODE_A}${METHOD_PATH}`, `${NODE_B}${METHOD_PATH}`])
+    })
+
+    it('should exclude the node for a minute when Retry-After is missing', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
+      const client = await pool.getClient() as unknown as MockClient
+
+      fetchSpy
+        .mockResolvedValueOnce(rateLimitedResponse())
+        .mockResolvedValueOnce(OK_RESPONSE)
+
+      await client.fetch(`${NODE_A}${METHOD_PATH}`)
+
+      now.mockReturnValue(1_000_000 + 59_000)
+
+      const urls = [
+        (await pool.getClient() as unknown as MockClient).url,
+        (await pool.getClient() as unknown as MockClient).url
+      ]
+
+      expect(urls).toEqual([NODE_B, NODE_B])
+    })
+
+    it('should cap Retry-After so a bad header cannot park the node for hours', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
+      const client = await pool.getClient() as unknown as MockClient
+
+      fetchSpy
+        .mockResolvedValueOnce(rateLimitedResponse('86400'))
+        .mockResolvedValueOnce(OK_RESPONSE)
+
+      await client.fetch(`${NODE_A}${METHOD_PATH}`)
+
+      now.mockReturnValue(1_000_000 + 5 * 60 * 1000 - 1_000)
+
+      expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_B)
+
+      now.mockReturnValue(1_000_000 + 5 * 60 * 1000 + 1_000)
+
+      const urls = [
+        (await pool.getClient() as unknown as MockClient).url,
+        (await pool.getClient() as unknown as MockClient).url
+      ]
+
+      expect(urls).toContain(NODE_A)
+    })
+
+    it('should return the rate limit response when there is no other node', async () => {
+      const pool = new GRPCConnectionPool('testnet', { dapiUrl: NODE_A })
+      const client = await pool.getClient() as unknown as MockClient
+      const response = rateLimitedResponse('30')
+
+      fetchSpy.mockResolvedValueOnce(response)
+
+      await expect(client.fetch(`${NODE_A}${METHOD_PATH}`)).resolves.toBe(response)
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('validator discovery', () => {
+    it('should replace the seeds with validators and refresh only on use', async () => {
+      jest.useFakeTimers()
+
+      try {
+        fetchSpy.mockResolvedValue(OK_RESPONSE)
+
+        const pool = new GRPCConnectionPool('testnet')
+        const client = await pool.getClient() as unknown as MockClient
+
+        await client.fetch(`${TESTNET_SEED_A}${METHOD_PATH}`)
+
+        // the first discovery is delayed, so it never competes with the first requests
+        await jest.advanceTimersByTimeAsync(2_500)
+
+        expect([...pool.dapiUrls].sort()).toEqual(['https://10.0.0.10:1443', 'https://10.0.0.9:1443'])
+
+        const afterFirstDiscovery = mockQuorumsInfoCalls
+
+        expect(afterFirstDiscovery).toBeGreaterThan(0)
+
+        // an idle pool does no work: no discovery until the next request
+        await jest.advanceTimersByTimeAsync(10 * 60 * 1000)
+
+        expect(mockQuorumsInfoCalls).toBe(afterFirstDiscovery)
+
+        // the next request after the interval re-discovers the validators
+        await client.fetch(`${TESTNET_SEED_A}${METHOD_PATH}`)
+        await jest.advanceTimersByTimeAsync(0)
+
+        expect(mockQuorumsInfoCalls).toBeGreaterThan(afterFirstDiscovery)
+      } finally {
+        jest.useRealTimers()
+      }
+    }, 2000)
   })
 
   describe('request deadline', () => {
@@ -201,7 +383,7 @@ describe('GRPCConnectionPool', () => {
 
       const response = await client.fetch(`${NODE_A}${METHOD_PATH}`)
 
-      expect(response).toEqual({ ok: true })
+      expect(response).toBe(OK_RESPONSE)
       expect(fetchSpy).toHaveBeenCalledTimes(2)
       // the abandoned request is aborted, freeing the connection
       expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(true)
@@ -231,7 +413,7 @@ describe('GRPCConnectionPool', () => {
         await jest.advanceTimersByTimeAsync(10_000)
         await jest.advanceTimersByTimeAsync(10)
 
-        await expect(request).resolves.toEqual({ ok: true })
+        await expect(request).resolves.toBe(OK_RESPONSE)
       } finally {
         jest.useRealTimers()
       }
@@ -274,7 +456,7 @@ describe('GRPCConnectionPool', () => {
       expect(fetchSpy.mock.calls[0][1]?.signal?.aborted ?? false).toBe(false)
 
       resolveStream(OK_RESPONSE)
-      await expect(request).resolves.toEqual({ ok: true })
+      await expect(request).resolves.toBe(OK_RESPONSE)
     }, 2000)
 
     it('should not apply the deadline to waitForStateTransitionResult', async () => {
@@ -294,7 +476,7 @@ describe('GRPCConnectionPool', () => {
       expect(fetchSpy.mock.calls[0][1]?.signal?.aborted ?? false).toBe(false)
 
       resolveLongPoll(OK_RESPONSE)
-      await expect(request).resolves.toEqual({ ok: true })
+      await expect(request).resolves.toBe(OK_RESPONSE)
     }, 2000)
 
     it('should not retry a broadcast that hit the deadline', async () => {
