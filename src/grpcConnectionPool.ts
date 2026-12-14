@@ -112,23 +112,6 @@ const DAPI_PORTS = {
 
 const isAbortError = (error: unknown): boolean => error instanceof Error && error.name === 'AbortError'
 
-// Retry-After is either a number of seconds or an HTTP date
-const parseRetryAfter = (value: string | null): number | undefined => {
-  if (value == null) {
-    return undefined
-  }
-
-  const seconds = Number(value)
-
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return seconds * 1000
-  }
-
-  const date = Date.parse(value)
-
-  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now())
-}
-
 // errors raised before the request is sent to the node, so it is always safe to send it to another node
 const CONNECT_ERROR_CODES = ['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'ENETDOWN']
 
@@ -505,7 +488,9 @@ export default class GRPCConnectionPool implements GRPCPool {
 
           // shortcut: only headers are checked, RESOURCE_EXHAUSTED from body trailers is not retried
           if (response.status === 429 || response.headers.get('grpc-status') === '8') {
-            this.#rateLimit(nodeUrl, parseRetryAfter(response.headers.get('Retry-After')))
+            const reset = Number(response.headers.get('ratelimit-reset'))
+
+            this.#rateLimit(nodeUrl, reset > 0 ? reset * 1000 : undefined)
 
             const canRetry = outerSignal?.aborted !== true && retry < this.retries
             const nextUrl = canRetry ? this.#nextNode(triedUrls) : undefined

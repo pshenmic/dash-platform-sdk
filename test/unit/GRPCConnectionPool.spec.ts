@@ -88,10 +88,10 @@ const LONG_POLL_PATH = '/org.dash.platform.dapi.v0.Platform/waitForStateTransiti
 
 const OK_RESPONSE = { ok: true, status: 200, headers: new Headers() } as unknown as Response
 
-const rateLimitedResponse = (retryAfter?: string, body?: { cancel: () => Promise<void> }): Response => ({
+const rateLimitedResponse = (headers: Record<string, string> = {}, body?: { cancel: () => Promise<void> }): Response => ({
   ok: false,
   status: 429,
-  headers: new Headers(retryAfter != null ? { 'Retry-After': retryAfter } : {}),
+  headers: new Headers(headers),
   body
 }) as unknown as Response
 
@@ -221,13 +221,13 @@ describe('GRPCConnectionPool', () => {
   })
 
   describe('rate limit', () => {
-    const expectExcludedFor = async (retryAfter: string | undefined, excludeMs: number): Promise<void> => {
+    const expectExcludedFor = async (headers: Record<string, string>, excludeMs: number): Promise<void> => {
       const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
       const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
       const client = await pool.getClient() as unknown as MockClient
 
       fetchSpy
-        .mockResolvedValueOnce(rateLimitedResponse(retryAfter))
+        .mockResolvedValueOnce(rateLimitedResponse(headers))
         .mockResolvedValueOnce(OK_RESPONSE)
 
       await client.fetch(`${NODE_A}${METHOD_PATH}`)
@@ -239,14 +239,14 @@ describe('GRPCConnectionPool', () => {
       expect((await pool.getClient() as unknown as MockClient).url).toBe(NODE_A)
     }
 
-    it('should retry on the next node and skip the rate limited one until Retry-After', async () => {
+    it('should retry on the next node and skip the rate limited one until the reset', async () => {
       const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000)
       const pool = new GRPCConnectionPool('testnet', { dapiUrl: [NODE_A, NODE_B] })
       const client = await pool.getClient() as unknown as MockClient
       const body = { cancel: jest.fn().mockResolvedValue(undefined) }
 
       fetchSpy
-        .mockResolvedValueOnce(rateLimitedResponse('30', body))
+        .mockResolvedValueOnce(rateLimitedResponse({ 'ratelimit-reset': '30' }, body))
         .mockResolvedValueOnce(OK_RESPONSE)
 
       await expect(client.fetch(`${NODE_A}${METHOD_PATH}`)).resolves.toBe(OK_RESPONSE)
@@ -272,18 +272,22 @@ describe('GRPCConnectionPool', () => {
       expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual([`${NODE_A}${METHOD_PATH}`, `${NODE_B}${METHOD_PATH}`])
     })
 
-    it('should exclude the node for a minute when Retry-After is missing', async () => {
-      await expectExcludedFor(undefined, 60_000)
+    it('should exclude the node for a minute when ratelimit-reset is missing', async () => {
+      await expectExcludedFor({}, 60_000)
     })
 
-    it('should cap Retry-After so a bad header cannot park the node for hours', async () => {
-      await expectExcludedFor('86400', 5 * 60 * 1000)
+    it('should use ratelimit-reset when it is present', async () => {
+      await expectExcludedFor({ 'ratelimit-reset': '12' }, 12_000)
+    })
+
+    it('should cap ratelimit-reset so a bad header cannot park the node for hours', async () => {
+      await expectExcludedFor({ 'ratelimit-reset': '86400' }, 5 * 60 * 1000)
     })
 
     it('should return the rate limit response when there is no other node', async () => {
       const pool = new GRPCConnectionPool('testnet', { dapiUrl: NODE_A })
       const client = await pool.getClient() as unknown as MockClient
-      const response = rateLimitedResponse('30')
+      const response = rateLimitedResponse({ 'ratelimit-reset': '30' })
 
       fetchSpy.mockResolvedValueOnce(response)
 
