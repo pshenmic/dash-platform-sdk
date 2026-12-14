@@ -16,7 +16,7 @@ const NODE_BASE_BAN_PERIOD_MS = 60 * 1000
 const NODE_DEFAULT_RATE_LIMIT_MS = 60 * 1000
 const NODE_MAX_RATE_LIMIT_MS = 5 * 60 * 1000
 // random spread of the quota weight, so the choice is not deterministic
-const NODE_QUOTA_JITTER = 0.2
+const NODE_QUOTA_JITTER = 0.1
 
 const SEED_DISCOVERY_DELAY_MS = 2500
 const SEED_DISCOVERY_TIMEOUT_MS = 3000
