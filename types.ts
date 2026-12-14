@@ -18,6 +18,8 @@ import {
   TokenPricingScheduleWASM,
   AddressWitnessWASM,
   IdentityPublicKeyInCreationWASM,
+  IdentityPublicKeyWASM,
+  IdentityWASM,
   OutputAddressWASM,
   OutputAddressNullableCreditsWASM,
   VerifiedAddressesTrunkState
@@ -156,6 +158,23 @@ export interface ShieldFromAssetLockParams extends ShieldedTransitionBaseParams 
   surplusOutput?: PlatformAddressLike
 }
 
+/** Identity balance -> pool (deposit). */
+export interface ShieldFromIdentityParams extends ShieldedTransitionBaseParams {
+  identity: IdentityWASM
+  recipient: OrchardAddressWASM
+  shieldAmount: bigint
+  /** identity nonce, see {IdentitiesController.getIdentityNonce} */
+  nonce: bigint
+  signingKey: IdentityPublicKeyWASM
+  privateKey: PrivateKeyWASM
+  userFeeIncrease: number
+  /** optional UTF-8 memo string (defaults to an empty memo) */
+  memo?: string
+  /** optional payment reference memo (protocol v15), 1 to 32 bytes. Mutually exclusive with `memo` */
+  paymentRef?: Uint8Array
+  senderOvk?: Uint8Array
+}
+
 /** Pool -> core L1 (spend). */
 export interface ShieldedWithdrawalParams extends ShieldedSpendParams {
   withdrawalAmount: bigint
@@ -211,6 +230,7 @@ export interface PrivateDocumentCreateFromShieldedPoolParams extends Omit<Shield
 export interface ShieldedTransitionParamsMap {
   shield: ShieldParams
   shieldFromAssetLock: ShieldFromAssetLockParams
+  shieldFromIdentity: ShieldFromIdentityParams
   shieldedWithdrawal: ShieldedWithdrawalParams
   unshield: UnshieldParams
   shieldedTransfer: ShieldedTransferParams
